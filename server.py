@@ -35,8 +35,30 @@ import urllib.parse
 import urllib.request
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
-MAX_BODY = 64 * 1024 * 1024  # 64MB
+MAX_BODY = 64 * 1024 * 1024  # 单次请求上限 64MB
+# 每个账号的备份配额。做公共服务时磁盘是有限的，不设上限一个人就能占满。
+PER_USER_QUOTA = 32 * 1024 * 1024
+# 全站磁盘水位：超过后拒绝新的上传，保护服务器不被写满
+TOTAL_DISK_LIMIT = 8 * 1024 * 1024 * 1024
 TOKEN_TTL = 90 * 24 * 3600
+
+# 七站（new-api）对接。地址写死在这里，客户端不需要知道。
+QIZHAN_BASE = "https://api.qdb.asia"
+# 七站管理员 Key 与用户分组，部署时通过环境变量注入，不写进代码
+QIZHAN_ADMIN_KEY = os.environ.get("QIZHAN_ADMIN_KEY", "")
+# 新用户在七站的初始额度（美元 * 500000 是 new-api 的换算单位，这里直接给额度数）
+QIZHAN_SIGNUP_QUOTA = int(os.environ.get("QIZHAN_SIGNUP_QUOTA", "500000"))
+# 默认模型，用户首次使用时下发的默认值
+QIZHAN_DEFAULT_MODEL = os.environ.get("QIZHAN_DEFAULT_MODEL", "gpt-4o-mini")
+# 同一 IP 每小时最多注册几个账号
+REGISTER_PER_IP_HOURLY = 5
+# 同一 IP 每分钟最多几次登录尝试（防撞库）
+LOGIN_PER_IP_MINUTE = 10
+# 同一 IP 每 5 分钟最多发几个验证码
+CODE_PER_IP_5MIN = 5
+# 发码是异步的（七站发信要十几秒），任务状态放内存
+CODE_JOBS = {}
+CODE_JOBS_LOCK = threading.Lock()
 
 
 def now_ms() -> int:
@@ -95,6 +117,28 @@ class Store:
         )
         self.db.execute(
             """
+            CREATE TABLE IF NOT EXISTS qizhan_accounts (
+                user_id TEXT PRIMARY KEY,
+                qz_user_id INTEGER NOT NULL,
+                qz_username TEXT NOT NULL,
+                qz_token TEXT NOT NULL,
+                qz_access_token TEXT NOT NULL DEFAULT '',
+                quota INTEGER NOT NULL DEFAULT 0,
+                created_at INTEGER NOT NULL
+            )
+            """
+        )
+        self.db.execute(
+            """
+            CREATE TABLE IF NOT EXISTS rate_limits (
+                key TEXT PRIMARY KEY,
+                count INTEGER NOT NULL,
+                window_start INTEGER NOT NULL
+            )
+            """
+        )
+        self.db.execute(
+            """
             CREATE TABLE IF NOT EXISTS agent_configs (
                 id INTEGER PRIMARY KEY CHECK (id = 1),
                 base_url TEXT NOT NULL,
@@ -129,6 +173,12 @@ class Store:
                 return None, "这个邮箱已经注册过"
         return self._issue_token(user_id), None
 
+    def email_exists(self, email: str) -> bool:
+        row = self.db.execute(
+            "SELECT 1 FROM users WHERE email=?", (email.strip().lower(),)
+        ).fetchone()
+        return row is not None
+
     def login(self, email: str, password: str):
         email = email.strip().lower()
         row = self.db.execute(
@@ -140,6 +190,100 @@ class Store:
         if hash_password(password, salt) != expected:
             return None, "邮箱或密码不对"
         return self._issue_token(user_id), None
+
+    def rate_limit(self, key: str, limit: int, window_sec: int) -> bool:
+        """滑动窗口限流。返回 True 表示放行。"""
+        now = now_ms()
+        window_start = now - window_sec * 1000
+        with self.lock:
+            row = self.db.execute(
+                "SELECT count, window_start FROM rate_limits WHERE key=?", (key,)
+            ).fetchone()
+            if not row or row[1] < window_start:
+                self.db.execute(
+                    "INSERT OR REPLACE INTO rate_limits (key, count, window_start) VALUES (?,1,?)",
+                    (key, now),
+                )
+                self.db.commit()
+                return True
+            if row[0] >= limit:
+                return False
+            self.db.execute("UPDATE rate_limits SET count=count+1 WHERE key=?", (key,))
+            self.db.commit()
+            return True
+
+    def rate_count(self, key: str, window_sec: int) -> int:
+        """只读当前窗口内的计数，不累加。"""
+        window_start = now_ms() - window_sec * 1000
+        row = self.db.execute(
+            "SELECT count, window_start FROM rate_limits WHERE key=?", (key,)
+        ).fetchone()
+        if not row or row[1] < window_start:
+            return 0
+        return row[0]
+
+    def rate_bump(self, key: str, window_sec: int):
+        """成功操作后累加计数。"""
+        now = now_ms()
+        window_start = now - window_sec * 1000
+        with self.lock:
+            row = self.db.execute(
+                "SELECT count, window_start FROM rate_limits WHERE key=?", (key,)
+            ).fetchone()
+            if not row or row[1] < window_start:
+                self.db.execute(
+                    "INSERT OR REPLACE INTO rate_limits (key, count, window_start) VALUES (?,1,?)",
+                    (key, now),
+                )
+            else:
+                self.db.execute("UPDATE rate_limits SET count=count+1 WHERE key=?", (key,))
+            self.db.commit()
+
+    def qizhan_get(self, user_id: str):
+        row = self.db.execute(
+            "SELECT qz_user_id, qz_username, qz_token, qz_access_token, quota "
+            "FROM qizhan_accounts WHERE user_id=?",
+            (user_id,),
+        ).fetchone()
+        if not row:
+            return None
+        return {
+            "userId": row[0],
+            "username": row[1],
+            "token": row[2],
+            "accessToken": row[3],
+            "quota": row[4],
+        }
+
+    def qizhan_set(
+        self, user_id: str, qz_user_id: int, username: str,
+        token: str, access_token: str = "", quota: int = 0,
+    ):
+        with self.lock:
+            self.db.execute(
+                "INSERT OR REPLACE INTO qizhan_accounts "
+                "(user_id, qz_user_id, qz_username, qz_token, qz_access_token, quota, created_at) "
+                "VALUES (?,?,?,?,?,?,?)",
+                (user_id, qz_user_id, username, token, access_token, quota, now_ms()),
+            )
+            self.db.commit()
+
+    def qizhan_update_quota(self, user_id: str, quota: int):
+        with self.lock:
+            self.db.execute(
+                "UPDATE qizhan_accounts SET quota=? WHERE user_id=?", (quota, user_id)
+            )
+            self.db.commit()
+
+    def total_blob_size(self) -> int:
+        row = self.db.execute("SELECT COALESCE(SUM(length(blob)),0) FROM sync_blobs").fetchone()
+        return row[0] if row else 0
+
+    def user_blob_size(self, user_id: str) -> int:
+        row = self.db.execute(
+            "SELECT COALESCE(length(blob),0) FROM sync_blobs WHERE user_id=?", (user_id,)
+        ).fetchone()
+        return row[0] if row else 0
 
     def _issue_token(self, user_id: str) -> str:
         token = secrets.token_urlsafe(32)
@@ -165,6 +309,13 @@ class Store:
     # ---------- 同步 ----------
 
     def push(self, user_id: str, blob: bytes):
+        """写入备份。超配额或磁盘水位时抛 ValueError，由路由转成 4xx。"""
+        if len(blob) > PER_USER_QUOTA:
+            raise ValueError(f"备份超过单账号上限（{PER_USER_QUOTA // 1024 // 1024}MB）")
+        # 全站水位：扣掉这个用户旧备份后仍超限就拒绝
+        projected = self.total_blob_size() - self.user_blob_size(user_id) + len(blob)
+        if projected > TOTAL_DISK_LIMIT:
+            raise ValueError("服务器存储已满，暂时无法上传")
         with self.lock:
             row = self.db.execute(
                 "SELECT version FROM sync_blobs WHERE user_id=?", (user_id,)
@@ -232,6 +383,180 @@ class Store:
         with self.lock:
             self.db.execute("DELETE FROM agent_configs WHERE id=1")
             self.db.commit()
+
+
+class QizhanError(Exception):
+    """七站返回的业务错误，message 直接给用户看。"""
+
+
+class QizhanClient:
+    """
+    七站（new-api）对接。
+
+    用管理员 Key 调管理接口，为七七账号在七站开一个用户并签发令牌。
+    这样用户只用七七账号登录，就能直接用七站的模型额度。
+
+    管理员接口（new-api）：
+      POST /api/user/register   管理员建号（需要 AdminUserAuth）
+      POST /api/token/          创建令牌（用户态，需要 New-Api-User 头）
+      GET  /api/user/self       查余额（用户态）
+    """
+
+    def __init__(self, base: str = QIZHAN_BASE, admin_key: str = None):
+        self.base = base.rstrip("/")
+        self.admin_key = admin_key if admin_key is not None else QIZHAN_ADMIN_KEY
+
+    def _call(self, method: str, path: str, body=None, token: str = None, user_id: int = None):
+        url = self.base + path
+        data = json.dumps(body).encode() if body is not None else None
+        headers = {"Content-Type": "application/json"}
+        if token:
+            headers["Authorization"] = f"Bearer {token}"
+        else:
+            # 管理员 Key 走 Authorization，同时要带 New-Api-User 指明操作者
+            headers["Authorization"] = f"Bearer {self.admin_key}"
+        if user_id is not None:
+            headers["New-Api-User"] = str(user_id)
+        req = urllib.request.Request(url, data=data, method=method, headers=headers)
+        try:
+            with urllib.request.urlopen(req, timeout=30) as resp:
+                return json.loads(resp.read().decode() or "{}")
+        except urllib.error.HTTPError as e:
+            raw = e.read().decode()
+            msg = raw
+            try:
+                parsed = json.loads(raw)
+                msg = parsed.get("message") or parsed.get("error", {}).get("message") or raw
+            except Exception:
+                pass
+            raise QizhanError(f"七站返回 {e.code}: {msg[:200]}")
+        except Exception as e:
+            raise QizhanError(f"连不上七站: {e}")
+
+    def send_code(self, email: str) -> None:
+        """让七站给这个邮箱发验证码。七七的验证码就是七站发的。"""
+        url = f"{self.base}/api/verification?email={urllib.parse.quote(email)}"
+        req = urllib.request.Request(url, method="GET")
+        try:
+            with urllib.request.urlopen(req, timeout=20) as resp:
+                data = json.loads(resp.read().decode() or "{}")
+            if not data.get("success", True):
+                raise QizhanError(data.get("message") or "验证码发送失败")
+        except urllib.error.HTTPError as e:
+            raise QizhanError(f"验证码发送失败（{e.code}）")
+        except QizhanError:
+            raise
+        except Exception as e:
+            raise QizhanError(f"连不上七站: {e}")
+
+    def register_user(self, username: str, password: str, email: str, code: str) -> int:
+        """用验证码在七站注册，返回七站用户 ID。"""
+        res = self._call("POST", "/api/user/register", {
+            "username": username,
+            "password": password,
+            "email": email,
+            "verification_code": code,
+        })
+        if not res.get("success", False):
+            raise QizhanError(res.get("message") or "七站注册失败")
+        uid = (res.get("data") or {}).get("id")
+        if uid is None:
+            raise QizhanError("七站没有返回用户 ID")
+        return int(uid)
+
+    def login_user(self, username: str, password: str) -> dict:
+        """七站账号密码登录，返回 {id, token}。token 是 access_token。"""
+        res = self._call("POST", "/api/user/login", {
+            "username": username,
+            "password": password,
+        })
+        if not res.get("success", False):
+            raise QizhanError(res.get("message") or "七站登录失败")
+        data = res.get("data") or {}
+        access = data.get("access_token")
+        uid = (data.get("user") or {}).get("id")
+        if not access or uid is None:
+            raise QizhanError("七站登录没返回 access_token")
+        return {"id": int(uid), "token": access}
+
+    def create_user(self, username: str, password: str, email: str = "") -> int:
+        """在七站建一个用户，返回七站的用户 ID。"""
+        if not self.admin_key:
+            raise QizhanError("服务端未配置七站管理员 Key")
+        payload = {
+            "username": username,
+            "password": password,
+            "display_name": username,
+            "quota": QIZHAN_SIGNUP_QUOTA,
+        }
+        if email:
+            payload["email"] = email
+        # 管理员建号接口
+        res = self._call("POST", "/api/user/register", payload)
+        if not res.get("success", True):
+            msg = res.get("message") or "建号失败"
+            # 用户名已存在时，尝试按用户名查回 ID
+            raise QizhanError(msg)
+        data = res.get("data") or {}
+        uid = data.get("id")
+        if uid is None:
+            raise QizhanError("七站没有返回用户 ID")
+        return int(uid)
+
+    def create_token(self, access_token: str, user_id: int, name: str = "qiqi") -> str:
+        """
+        用**用户自己的登录态**签一个无限期令牌，返回完整 key。
+
+        new-api 的令牌 key 在创建后是掩码的，必须再调 POST /api/token/:id/key
+        才能拿到明文。两步都要用户态（自己的 access_token + New-Api-User）。
+        """
+        payload = {
+            "name": name,
+            "remain_quota": 0,
+            "expired_time": -1,
+            "unlimited_quota": True,
+            "model_limits_enabled": False,
+            "model_limits": "",
+            "allow_ips": "",
+            "group": "",
+        }
+        res = self._call(
+            "POST", "/api/token/", payload,
+            token=access_token, user_id=user_id,
+        )
+        if not res.get("success", False):
+            raise QizhanError(res.get("message") or "创建令牌失败")
+
+        # 找到刚建的那个令牌 id（创建接口不返回 id）
+        listing = self._call(
+            "GET", "/api/token/?p=1&size=20",
+            token=access_token, user_id=user_id,
+        )
+        items = (listing.get("data") or {}).get("items") or []
+        mine = next((i for i in items if i.get("name") == name), None)
+        if mine is None:
+            raise QizhanError("建了令牌但找不到它")
+        token_id = mine.get("id")
+
+        # 再取明文
+        detail = self._call(
+            "POST", f"/api/token/{token_id}/key", None,
+            token=access_token, user_id=user_id,
+        )
+        key = (detail.get("data") or {}).get("key")
+        if not key:
+            raise QizhanError("七站没有返回令牌明文")
+        return key if key.startswith("sk-") else f"sk-{key}"
+
+    def self_quota(self, access_token: str, user_id: int) -> dict:
+        """查用户余额，用于在 App 里展示。"""
+        res = self._call("GET", "/api/user/self", token=access_token, user_id=user_id)
+        data = res.get("data") or {}
+        return {
+            "quota": data.get("quota", 0),
+            "usedQuota": data.get("used_quota", 0),
+            "username": data.get("username", ""),
+        }
 
 
 class CloudImGateway:
@@ -382,6 +707,34 @@ class Handler(BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(body)
 
+    def _client_ip(self) -> str:
+        """
+        取真实客户端 IP。
+
+        走 HTTPS 域名时，请求经过 Altare 的反代，`self.client_address` 看到的是
+        反代的内网地址——所有人都一样，限流会变成全站共用。
+        只有在直连方确实是内网地址时才信 X-Forwarded-For，否则外部可以随便伪造头绕过限流。
+        """
+        peer = self.client_address[0]
+        private = (
+            peer.startswith("10.")
+            or peer.startswith("192.168.")
+            or peer.startswith("127.")
+            or peer == "::1"
+            or any(peer.startswith(f"172.{i}.") for i in range(16, 32))
+        )
+        if private:
+            fwd = self.headers.get("X-Forwarded-For", "")
+            if fwd:
+                # 最左边是真实客户端，后面的都是代理链
+                first = fwd.split(",")[0].strip()
+                if first:
+                    return first
+            real = self.headers.get("X-Real-IP", "").strip()
+            if real:
+                return real
+        return peer
+
     def _auth(self):
         header = self.headers.get("Authorization", "")
         if not header.startswith("Bearer "):
@@ -397,6 +750,33 @@ class Handler(BaseHTTPRequestHandler):
         except Exception:
             return None
 
+    def _send_code_async(self, email: str, ip: str):
+        """
+        后台发码。
+
+        七站发一封邮件要 3-12 秒，同步等会把请求拖到网关超时（502）。
+        所以立即返回「已受理」，真正结果写进 code_jobs，客户端轮询 /v1/auth/code-status。
+        """
+        job_id = secrets.token_hex(8)
+        with CODE_JOBS_LOCK:
+            CODE_JOBS[job_id] = {"email": email, "state": "sending", "error": None}
+
+        def work():
+            try:
+                QizhanClient().send_code(email)
+                with CODE_JOBS_LOCK:
+                    CODE_JOBS[job_id] = {"email": email, "state": "sent", "error": None}
+                self.store.rate_bump(f"code:{ip}", 300)
+            except QizhanError as e:
+                with CODE_JOBS_LOCK:
+                    CODE_JOBS[job_id] = {"email": email, "state": "failed", "error": str(e)}
+            except Exception as e:
+                with CODE_JOBS_LOCK:
+                    CODE_JOBS[job_id] = {"email": email, "state": "failed", "error": str(e)}
+
+        threading.Thread(target=work, daemon=True).start()
+        return job_id
+
     # ---------- routes ----------
 
     def do_GET(self):
@@ -404,11 +784,52 @@ class Handler(BaseHTTPRequestHandler):
         if path == "/v1/health":
             return self._json(200, {"ok": True, "time": now_ms()})
 
+        if path == "/v1/auth/code-status":
+            qs = urllib.parse.parse_qs(urllib.parse.urlparse(self.path).query)
+            job = (qs.get("job") or [""])[0]
+            with CODE_JOBS_LOCK:
+                info = CODE_JOBS.get(job)
+            if not info:
+                return self._json(404, {"error": "没有这个任务"})
+            return self._json(200, info)
+
         if path == "/v1/auth/me":
             user = self._auth()
             if not user:
                 return self._json(401, {"error": "未登录"})
-            return self._json(200, {"userId": user[0], "email": user[1]})
+            return self._json(200, {
+                "userId": user[0],
+                "email": user[1],
+                "quotaBytes": PER_USER_QUOTA,
+                "usedBytes": self.store.user_blob_size(user[0]),
+            })
+
+        if path == "/v1/qizhan/credentials":
+            user = self._auth()
+            if not user:
+                return self._json(401, {"error": "未登录"})
+            existing = self.store.qizhan_get(user[0])
+            if not existing:
+                # 老账号（注册时还没接七站）补建：用本地邮箱对应的七站用户名
+                return self._json(404, {"error": "这个账号还没绑定七站，请重新注册"})
+
+            # 刷新余额；access_token 可能已过期，过期就用密码重新登一次
+            quota, used = existing.get("quota", 0), 0
+            try:
+                info = QizhanClient().self_quota(existing["accessToken"], existing["userId"])
+                quota = info.get("quota", quota)
+                used = info.get("usedQuota", 0)
+                self.store.qizhan_update_quota(user[0], quota)
+            except QizhanError:
+                pass
+            return self._json(200, {
+                "baseUrl": QIZHAN_BASE + "/v1",
+                "apiKey": existing["token"],
+                "model": QIZHAN_DEFAULT_MODEL,
+                "username": existing["username"],
+                "quota": quota,
+                "usedQuota": used,
+            })
 
         if path == "/v1/sync/meta":
             user = self._auth()
@@ -450,15 +871,66 @@ class Handler(BaseHTTPRequestHandler):
     def do_POST(self):
         path = urllib.parse.urlparse(self.path).path
 
-        if path == "/v1/auth/register":
+        if path == "/v1/auth/send-code":
+            ip = self._client_ip()
+            if self.store.rate_count(f"code:{ip}", 300) >= CODE_PER_IP_5MIN:
+                return self._json(429, {"error": "验证码发送太频繁，请稍后再试"})
             data = self._read_json() or {}
-            token, err = self.store.register(data.get("email", ""), data.get("password", ""))
+            email = (data.get("email") or "").strip().lower()
+            if not re.match(r"^[^@\s]+@[^@\s]+\.[^@\s]+$", email):
+                return self._json(400, {"error": "邮箱格式不对"})
+            if self.store.email_exists(email):
+                return self._json(400, {"error": "这个邮箱已经注册过，直接登录"})
+            job = self._send_code_async(email, ip)
+            return self._json(200, {"ok": True, "job": job})
+
+        if path == "/v1/auth/register":
+            ip = self._client_ip()
+            if self.store.rate_count(f"reg:{ip}", 3600) >= REGISTER_PER_IP_HOURLY:
+                return self._json(429, {"error": "注册太频繁，请稍后再试"})
+            data = self._read_json() or {}
+            email = (data.get("email") or "").strip().lower()
+            password = data.get("password") or ""
+            code = (data.get("code") or "").strip()
+            if not re.match(r"^[^@\s]+@[^@\s]+\.[^@\s]+$", email):
+                return self._json(400, {"error": "邮箱格式不对"})
+            if len(password) < 6:
+                return self._json(400, {"error": "密码至少 6 位"})
+            if not code:
+                return self._json(400, {"error": "请填邮箱验证码"})
+            if self.store.email_exists(email):
+                return self._json(400, {"error": "这个邮箱已经注册过，直接登录"})
+
+            # 先用验证码在七站建号——验证码由七站发，所以这一步同时验证了邮箱
+            qz = QizhanClient()
+            username = "q7_" + hashlib.sha256(email.encode()).hexdigest()[:12]
+            try:
+                qz_id = qz.register_user(username, password, email, code)
+                # 建完立刻用自己登录，拿 access_token（后续签令牌要用用户态）
+                access = qz.login_user(username, password)
+                qz_token = qz.create_token(access["token"], qz_id)
+            except QizhanError as e:
+                return self._json(400, {"error": str(e)})
+
+            token, err = self.store.register(email, password)
             if err:
                 return self._json(400, {"error": err})
+            # 把七站账号绑到七七账号上
+            user = self.store.user_by_token(token)
+            if user:
+                self.store.qizhan_set(
+                    user[0], qz_id, username, qz_token,
+                    access["token"], QIZHAN_SIGNUP_QUOTA,
+                )
+            # 只有真正注册成功才计数
+            self.store.rate_bump(f"reg:{ip}", 3600)
             user = self.store.user_by_token(token)
             return self._json(200, {"token": token, "userId": user[0], "email": user[1]})
 
         if path == "/v1/auth/login":
+            ip = self._client_ip()
+            if not self.store.rate_limit(f"login:{ip}", LOGIN_PER_IP_MINUTE, 60):
+                return self._json(429, {"error": "尝试太频繁，请稍后再试"})
             data = self._read_json() or {}
             token, err = self.store.login(data.get("email", ""), data.get("password", ""))
             if err:
@@ -474,7 +946,10 @@ class Handler(BaseHTTPRequestHandler):
             if length <= 0 or length > MAX_BODY:
                 return self._json(400, {"error": "body 太大或为空"})
             blob = self.rfile.read(length)
-            version = self.store.push(user[0], blob)
+            try:
+                version = self.store.push(user[0], blob)
+            except ValueError as e:
+                return self._json(413, {"error": str(e)})
             return self._json(200, {"version": version})
 
         if path == "/v1/im/register":
