@@ -389,6 +389,38 @@ class QizhanError(Exception):
     """七站返回的业务错误，message 直接给用户看。"""
 
 
+# 七站的报错是英文的，用户看不懂。这里把常见的翻成中文，没收录的原样返回。
+QIZHAN_ERROR_ZH = {
+    "Email address is already in use": "这个邮箱已经注册过了，直接登录",
+    "Email is already in use": "这个邮箱已经注册过了，直接登录",
+    "Verification code is incorrect or has expired": "验证码不对或已过期，请重新获取",
+    "Email verification is enabled, please enter email address and verification code":
+        "请填邮箱和验证码",
+    "Username is already taken": "这个用户名已被占用",
+    "Username or password is incorrect, or user has been banned":
+        "七站的用户名或密码不对（或者账号已被封）",
+    "Invalid username or password": "七站的用户名或密码不对",
+    "Username contains invalid characters": "用户名含有不支持的字符",
+    "Password must be at least 8 characters": "密码至少 8 位",
+    "Invalid email format": "邮箱格式不对",
+    "User registration is disabled": "七站目前关闭了注册",
+    "Too many requests": "操作太频繁，请稍后再试",
+}
+
+
+def translate_qizhan_error(msg: str) -> str:
+    """把七站的英文报错翻成中文；没收录的原样返回。"""
+    text = (msg or "").strip()
+    for en, zh in QIZHAN_ERROR_ZH.items():
+        if en.lower() == text.lower():
+            return zh
+    # 包含匹配：七站有时会在后面拼细节
+    for en, zh in QIZHAN_ERROR_ZH.items():
+        if en.lower() in text.lower():
+            return zh
+    return text
+
+
 class QizhanClient:
     """
     七站（new-api）对接。
@@ -449,8 +481,13 @@ class QizhanClient:
         except Exception as e:
             raise QizhanError(f"连不上七站: {e}")
 
-    def register_user(self, username: str, password: str, email: str, code: str) -> int:
-        """用验证码在七站注册，返回七站用户 ID。"""
+    def register_user(self, username: str, password: str, email: str, code: str) -> None:
+        """
+        用验证码在七站注册。
+
+        七站的注册接口只返回 `{"success":true}`，**不返回用户 ID**，
+        所以这里只管建号，ID 与 access_token 一律从随后的登录接口拿。
+        """
         res = self._call("POST", "/api/user/register", {
             "username": username,
             "password": password,
@@ -458,11 +495,7 @@ class QizhanClient:
             "verification_code": code,
         })
         if not res.get("success", False):
-            raise QizhanError(res.get("message") or "七站注册失败")
-        uid = (res.get("data") or {}).get("id")
-        if uid is None:
-            raise QizhanError("七站没有返回用户 ID")
-        return int(uid)
+            raise QizhanError(translate_qizhan_error(res.get("message") or "七站注册失败"))
 
     def login_user(self, username: str, password: str) -> dict:
         """七站账号密码登录，返回 {id, token}。token 是 access_token。"""
@@ -471,7 +504,7 @@ class QizhanClient:
             "password": password,
         })
         if not res.get("success", False):
-            raise QizhanError(res.get("message") or "七站登录失败")
+            raise QizhanError(translate_qizhan_error(res.get("message") or "七站登录失败"))
         data = res.get("data") or {}
         access = data.get("access_token")
         uid = (data.get("user") or {}).get("id")
@@ -905,9 +938,10 @@ class Handler(BaseHTTPRequestHandler):
             qz = QizhanClient()
             username = "q7_" + hashlib.sha256(email.encode()).hexdigest()[:12]
             try:
-                qz_id = qz.register_user(username, password, email, code)
-                # 建完立刻用自己登录，拿 access_token（后续签令牌要用用户态）
+                qz.register_user(username, password, email, code)
+                # 注册接口不返回 ID，登录一次把 id 与 access_token 一起拿到
                 access = qz.login_user(username, password)
+                qz_id = access["id"]
                 qz_token = qz.create_token(access["token"], qz_id)
             except QizhanError as e:
                 return self._json(400, {"error": str(e)})
@@ -925,6 +959,54 @@ class Handler(BaseHTTPRequestHandler):
             # 只有真正注册成功才计数
             self.store.rate_bump(f"reg:{ip}", 3600)
             user = self.store.user_by_token(token)
+            return self._json(200, {"token": token, "userId": user[0], "email": user[1]})
+
+        if path == "/v1/auth/link-qizhan":
+            """
+            已有七站账号的用户，用七站密码把两者绑起来。
+
+            场景：用户早在七站注册过（有额度），不想新建一个空号。
+            七七这边建本地账号，七站那边直接用已有账号登录拿令牌。
+            """
+            ip = self._client_ip()
+            if self.store.rate_count(f"link:{ip}", 3600) >= REGISTER_PER_IP_HOURLY:
+                return self._json(429, {"error": "操作太频繁，请稍后再试"})
+            data = self._read_json() or {}
+            email = (data.get("email") or "").strip().lower()
+            password = data.get("password") or ""
+            qz_user = (data.get("qzUsername") or "").strip()
+            qz_pass = data.get("qzPassword") or ""
+            if not re.match(r"^[^@\s]+@[^@\s]+\.[^@\s]+$", email):
+                return self._json(400, {"error": "邮箱格式不对"})
+            if len(password) < 6:
+                return self._json(400, {"error": "密码至少 6 位"})
+            if not qz_user or not qz_pass:
+                return self._json(400, {"error": "请填七站的用户名和密码"})
+            if self.store.email_exists(email):
+                return self._json(400, {"error": "这个邮箱已经注册过，直接登录"})
+
+            qz = QizhanClient()
+            try:
+                access = qz.login_user(qz_user, qz_pass)
+                qz_token = qz.create_token(access["token"], access["id"])
+            except QizhanError as e:
+                return self._json(400, {"error": str(e)})
+
+            token, err = self.store.register(email, password)
+            if err:
+                return self._json(400, {"error": err})
+            user = self.store.user_by_token(token)
+            if user:
+                info = {}
+                try:
+                    info = qz.self_quota(access["token"], access["id"])
+                except QizhanError:
+                    pass
+                self.store.qizhan_set(
+                    user[0], access["id"], qz_user, qz_token,
+                    access["token"], info.get("quota", 0),
+                )
+            self.store.rate_bump(f"link:{ip}", 3600)
             return self._json(200, {"token": token, "userId": user[0], "email": user[1]})
 
         if path == "/v1/auth/login":
