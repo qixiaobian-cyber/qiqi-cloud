@@ -179,6 +179,26 @@ class Store:
         ).fetchone()
         return row is not None
 
+    def user_id_by_email(self, email: str):
+        row = self.db.execute(
+            "SELECT id FROM users WHERE email=?", (email.strip().lower(),)
+        ).fetchone()
+        return row[0] if row else None
+
+    def set_password(self, email: str, password: str):
+        """改本地账号密码，返回用户 id。用于「邮箱已存在但没绑七站」的接管。"""
+        email = email.strip().lower()
+        salt = secrets.token_hex(16)
+        with self.lock:
+            cur = self.db.execute(
+                "UPDATE users SET salt=?, password_hash=? WHERE email=?",
+                (salt, hash_password(password, salt), email),
+            )
+            self.db.commit()
+            if cur.rowcount == 0:
+                return None
+        return self.user_id_by_email(email)
+
     def login(self, email: str, password: str):
         email = email.strip().lower()
         row = self.db.execute(
@@ -982,8 +1002,12 @@ class Handler(BaseHTTPRequestHandler):
                 return self._json(400, {"error": "密码至少 6 位"})
             if not qz_user or not qz_pass:
                 return self._json(400, {"error": "请填七站的用户名和密码"})
-            if self.store.email_exists(email):
-                return self._json(400, {"error": "这个邮箱已经注册过，直接登录"})
+
+            existing_uid = self.store.user_id_by_email(email)
+            if existing_uid:
+                # 邮箱已存在：已绑七站的直接去登录；没绑的允许用七站凭据接管
+                if self.store.qizhan_get(existing_uid):
+                    return self._json(400, {"error": "这个邮箱已经注册过，直接登录"})
 
             qz = QizhanClient()
             try:
@@ -992,10 +1016,16 @@ class Handler(BaseHTTPRequestHandler):
             except QizhanError as e:
                 return self._json(400, {"error": str(e)})
 
-            token, err = self.store.register(email, password)
-            if err:
-                return self._json(400, {"error": err})
-            user = self.store.user_by_token(token)
+            if existing_uid:
+                # 接管：用本次填的密码覆盖本地密码，再把七站绑定补上
+                user_id = self.store.set_password(email, password)
+                token = self.store._issue_token(user_id)
+                user = self.store.user_by_token(token)
+            else:
+                token, err = self.store.register(email, password)
+                if err:
+                    return self._json(400, {"error": err})
+                user = self.store.user_by_token(token)
             if user:
                 info = {}
                 try:
